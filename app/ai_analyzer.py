@@ -9,9 +9,11 @@ class LogAnalysisResult(BaseModel):
     root_cause: str
     suggested_fix: str
     code_patch: str
+    target_file: str
+    fixed_file_content: str
 
 
-EXCLUDED_KEYWORDS = ("embedding", "imagen", "veo", "tts", "audio", "robotics", "computer-use")
+EXCLUDED_KEYWORDS = ("embedding", "imagen", "veo", "tts", "audio", "robotics", "computer-use", "image")
 
 
 def get_cheapest_suitable_models(client: genai.Client) -> list[str]:
@@ -68,7 +70,7 @@ def get_cheapest_suitable_models(client: genai.Client) -> list[str]:
     return list(dict.fromkeys(ranked))
 
 
-def analyze_failure_log(repo_name: str, workflow_name: str, filtered_log: str) -> LogAnalysisResult:
+def analyze_failure_log(repo_name: str, workflow_name: str, filtered_log: str,repo_files: dict[str, str] | None = None) -> LogAnalysisResult:
     api_key = os.getenv("GEMINI_API_KEY")
     if not api_key:
         raise ValueError("GEMINI_API_KEY is not set in environment variables.")
@@ -77,18 +79,32 @@ def analyze_failure_log(repo_name: str, workflow_name: str, filtered_log: str) -
     models_to_try = get_cheapest_suitable_models(client)
     print(f"Models ordered by lowest cost: {models_to_try}")
 
+    if repo_files:
+        files_context = "\n\n".join(
+            f"--- FILE: {path} ---\n{content}" for path, content in repo_files.items()
+        )
+    else:
+        files_context = "No source files provided."
+
     prompt = f"""
     You are an expert DevOps and Senior Software Engineer.
-    A GitHub Actions CI/CD workflow failed. Analyze the filtered build log below and provide:
-    1. root_cause: A clear, concise explanation of why the build/test failed.
-    2. suggested_fix: Actionable step-by-step instructions to resolve the issue.
-    3. code_patch: The exact command, config change, or code snippet to fix it (or "N/A" if not applicable).
+    A GitHub Actions CI/CD workflow failed. Analyze the filtered build log and repository files below.
+
+    Provide:
+    1. root_cause: Clear explanation of why the build/test failed.
+    2. suggested_fix: Step-by-step instructions to resolve the issue.
+    3. code_patch: Short snippet showing the exact fix.
+    4. target_file: The exact relative path of the file that needs to be modified (e.g., "calculator.py"). Leave empty "" if no file edit can fix it.
+    5. fixed_file_content: The COMPLETE updated content of target_file with the bug fixed (do not truncate or use placeholders). Leave empty "" if target_file is empty.
 
     Repository: {repo_name}
     Workflow: {workflow_name}
 
     --- FILTERED LOGS ---
     {filtered_log}
+
+    --- REPOSITORY FILES ---
+    {files_context}
     """
 
     cycle = 0
@@ -106,7 +122,7 @@ def analyze_failure_log(repo_name: str, workflow_name: str, filtered_log: str) -
                     config=types.GenerateContentConfig(
                         response_mime_type="application/json",
                         response_schema=LogAnalysisResult,
-                        temperature=0.2,
+                        temperature=0.1,
                     ),
                 )
                 print(f"Success using model: {model_name}")

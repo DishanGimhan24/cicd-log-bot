@@ -1,12 +1,14 @@
 import os
 import hmac
 import hashlib
+import traceback
 import httpx
 from fastapi import FastAPI, Request, Header, HTTPException, BackgroundTasks
 from dotenv import load_dotenv
 
 from app.log_parser import extract_relevant_logs
 from app.ai_analyzer import analyze_failure_log
+from app.github_fixer import fetch_repo_source_files, create_auto_fix_pr
 from app.notifier import send_notifications
 
 load_dotenv()
@@ -56,7 +58,7 @@ async def fetch_failed_job_logs(repo_full_name: str, run_id: int) -> str:
 
 
 async def process_workflow_failure(repo_name: str, workflow_name: str, branch: str, run_id: int, run_url: str):
-    """Background task: Logs ගෙන AI මගින් විශ්ලේෂණය කර Notification යවයි."""
+    """Background task: Logs සහ Source files ගෙන AI විශ්ලේෂණය කර Auto-Fix PR සහ Email යවයි."""
     try:
         raw_logs = await fetch_failed_job_logs(repo_name, run_id)
         if not raw_logs:
@@ -64,12 +66,17 @@ async def process_workflow_failure(repo_name: str, workflow_name: str, branch: s
             return
 
         filtered_logs = extract_relevant_logs(raw_logs)
-        analysis = analyze_failure_log(repo_name, workflow_name, filtered_logs)
-        await send_notifications(repo_name, workflow_name, branch, run_url, analysis)
-        print(f"Successfully analyzed and notified failure for {repo_name} (Run #{run_id})")
+        repo_files = await fetch_repo_source_files(repo_name, branch)
+
+        analysis = analyze_failure_log(repo_name, workflow_name, filtered_logs, repo_files)
+        pr_url = await create_auto_fix_pr(repo_name, branch, run_id, analysis)
+
+        await send_notifications(repo_name, workflow_name, branch, run_url, analysis, pr_url=pr_url)
+        print(f"Successfully analyzed, created PR ({pr_url}), and emailed report for {repo_name} (Run #{run_id})")
 
     except Exception as e:
         print(f"Error processing workflow failure: {e}")
+        traceback.print_exc()
 
 
 @app.get("/health")
@@ -99,11 +106,14 @@ async def github_webhook(
     workflow_run = data.get("workflow_run", {})
     conclusion = workflow_run.get("conclusion")
 
-    # 3. Workflow එක අවසන් වී (completed) සහ fail වී (failure) ඇත්නම් පමණක් ක්‍රියාත්මක වීම
+    # AI විසින් සාදන 'ai-fix/' branch එකක run එකක් නම් නැවත loop වීම වැළැක්වීම
+    branch = workflow_run.get("head_branch", "unknown")
+    if branch.startswith("ai-fix/"):
+        return {"message": "Ignored failure on AI fix branch to prevent loops."}
+
     if action == "completed" and conclusion == "failure":
         repo_name = data["repository"]["full_name"]
         workflow_name = workflow_run.get("name", "Unknown Workflow")
-        branch = workflow_run.get("head_branch", "unknown")
         run_id = workflow_run["id"]
         run_url = workflow_run["html_url"]
 

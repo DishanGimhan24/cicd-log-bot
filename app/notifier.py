@@ -1,4 +1,5 @@
 import os
+import time
 import asyncio
 import smtplib
 import html
@@ -13,16 +14,16 @@ def _send_email_sync(
     branch: str,
     run_url: str,
     analysis: LogAnalysisResult,
+    pr_url: str | None = None,
 ):
-    """SMTP හරහා HTML සහ Plain-Text Email පණිවිඩය යවයි."""
     smtp_host = os.getenv("SMTP_HOST", "smtp.gmail.com")
     smtp_port = int(os.getenv("SMTP_PORT", "465"))
     sender = os.getenv("SMTP_EMAIL")
-    password = os.getenv("SMTP_APP_PASSWORD")
+    password = os.getenv("SMTP_APP_PASSWORD").replace(" ", "")
     receivers_raw = os.getenv("ALERT_RECEIVER_EMAIL")
 
     if not all([sender, password, receivers_raw]):
-        return
+        raise ValueError("Missing SMTP_EMAIL, SMTP_APP_PASSWORD, or ALERT_RECEIVER_EMAIL in config")
 
     receivers = [email.strip() for email in receivers_raw.split(",") if email.strip()]
 
@@ -31,14 +32,14 @@ def _send_email_sync(
     msg["From"] = sender
     msg["To"] = ", ".join(receivers)
 
-    # 1. Plain-text fallback
+    pr_plain_line = f"Auto-Fix PR: {pr_url}\n" if pr_url else ""
     plain_body = f"""CI/CD Workflow Failure Detected
 
 Repository : {repo_name}
 Workflow   : {workflow_name}
 Branch     : {branch}
 GitHub Run : {run_url}
-
+{pr_plain_line}
 🔍 ROOT CAUSE:
 {analysis.root_cause}
 
@@ -50,7 +51,14 @@ GitHub Run : {run_url}
 """
     msg.set_content(plain_body)
 
-    # 2. Formatted HTML Email Body
+    pr_button_html = ""
+    if pr_url:
+        pr_button_html = f"""
+        <a href="{html.escape(pr_url)}" style="background-color: #16a34a; color: #ffffff; padding: 10px 16px; text-decoration: none; border-radius: 6px; font-weight: bold; margin-right: 10px; display: inline-block;">
+          ✅ Review & Merge Auto-Fix PR
+        </a>
+        """
+
     html_body = f"""
     <html>
       <body style="font-family: Arial, sans-serif; color: #1f2937; line-height: 1.6;">
@@ -74,7 +82,8 @@ GitHub Run : {run_url}
             <pre style="background-color: #111827; color: #f9fafb; padding: 12px; border-radius: 6px; overflow-x: auto; font-size: 13px;"><code>{html.escape(analysis.code_patch)}</code></pre>
 
             <div style="margin-top: 24px;">
-              <a href="{html.escape(run_url)}" style="background-color: #dc2626; color: #ffffff; padding: 10px 16px; text-decoration: none; border-radius: 6px; font-weight: bold;">
+              {pr_button_html}
+              <a href="{html.escape(run_url)}" style="background-color: #dc2626; color: #ffffff; padding: 10px 16px; text-decoration: none; border-radius: 6px; font-weight: bold; display: inline-block;">
                 View Failed Run on GitHub
               </a>
             </div>
@@ -85,9 +94,27 @@ GitHub Run : {run_url}
     """
     msg.add_alternative(html_body, subtype="html")
 
-    with smtplib.SMTP_SSL(smtp_host, smtp_port) as smtp:
-        smtp.login(sender, password)
-        smtp.send_message(msg)
+    last_err = None
+    for attempt in range(2):
+        try:
+            if smtp_port == 587:
+                with smtplib.SMTP(smtp_host, smtp_port, timeout=20) as smtp:
+                    smtp.ehlo()
+                    smtp.starttls()
+                    smtp.ehlo()
+                    smtp.login(sender, password)
+                    smtp.send_message(msg)
+            else:
+                with smtplib.SMTP_SSL(smtp_host, smtp_port, timeout=20) as smtp:
+                    smtp.login(sender, password)
+                    smtp.send_message(msg)
+            return
+        except Exception as e:
+            last_err = e
+            print(f"SMTP attempt {attempt + 1} failed: {e}")
+            time.sleep(2)
+
+    raise RuntimeError(f"Failed to send email after retries: {last_err}")
 
 
 async def send_notifications(
@@ -96,83 +123,8 @@ async def send_notifications(
     branch: str,
     run_url: str,
     analysis: LogAnalysisResult,
+    pr_url: str | None = None,
 ):
-    slack_url = os.getenv("SLACK_WEBHOOK_URL")
-    discord_url = os.getenv("DISCORD_WEBHOOK_URL")
-
-    async with httpx.AsyncClient(timeout=15.0) as client:
-        # 1. Slack Notification
-        if slack_url:
-            slack_payload = {
-                "blocks": [
-                    {
-                        "type": "header",
-                        "text": {
-                            "type": "plain_text",
-                            "text": f"🚨 CI/CD Build Failed: {repo_name}",
-                        },
-                    },
-                    {
-                        "type": "section",
-                        "fields": [
-                            {"type": "mrkdwn", "text": f"*Workflow:*\n{workflow_name}"},
-                            {"type": "mrkdwn", "text": f"*Branch:*\n`{branch}`"},
-                        ],
-                    },
-                    {
-                        "type": "section",
-                        "text": {
-                            "type": "mrkdwn",
-                            "text": f"*🔍 Root Cause:*\n{analysis.root_cause}\n\n*🛠️ Suggested Fix:*\n{analysis.suggested_fix}",
-                        },
-                    },
-                    {
-                        "type": "section",
-                        "text": {
-                            "type": "mrkdwn",
-                            "text": f"*💻 Code Patch / Command:*\n```{analysis.code_patch}```",
-                        },
-                    },
-                    {
-                        "type": "actions",
-                        "elements": [
-                            {
-                                "type": "button",
-                                "text": {"type": "plain_text", "text": "View Failed Run on GitHub"},
-                                "url": run_url,
-                                "style": "danger",
-                            }
-                        ],
-                    },
-                ]
-            }
-            await client.post(slack_url, json=slack_payload)
-
-        # 2. Discord Notification
-        if discord_url:
-            discord_payload = {
-                "embeds": [
-                    {
-                        "title": f"🚨 CI/CD Build Failed: {repo_name}",
-                        "url": run_url,
-                        "color": 15158332,
-                        "fields": [
-                            {"name": "Workflow", "value": workflow_name, "inline": True},
-                            {"name": "Branch", "value": f"`{branch}`", "inline": True},
-                            {"name": "🔍 Root Cause", "value": analysis.root_cause[:1024], "inline": False},
-                            {"name": "🛠️ Suggested Fix", "value": analysis.suggested_fix[:1024], "inline": False},
-                            {
-                                "name": "💻 Code Patch",
-                                "value": f"```\n{analysis.code_patch[:1000]}\n```",
-                                "inline": False,
-                            },
-                        ],
-                    }
-                ]
-            }
-            await client.post(discord_url, json=discord_payload)
-
-    # 3. Email Notification (Non-blocking thread එකකින් යවයි)
     await asyncio.to_thread(
         _send_email_sync,
         repo_name,
@@ -180,4 +132,5 @@ async def send_notifications(
         branch,
         run_url,
         analysis,
+        pr_url,
     )
