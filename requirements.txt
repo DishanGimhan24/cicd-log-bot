@@ -5,4 +5,6 @@ google-genai
 python-dotenv
 pydantic
 sqlalchemy
+psycopg[binary]
 psycopg2-binary
+itsdangerous
