@@ -14,10 +14,12 @@ class LogAnalysisResult(BaseModel):
 
 
 class AnalysisMetadata(BaseModel):
-    model_used: str
-    input_tokens: int
-    output_tokens: int
-    estimated_cost_usd: float
+    model_used: str | None = None
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    cached_tokens: int | None = None
+    estimated_cost_usd: float | None = None
+    usage_status: str = "unavailable"
 
 
 EXCLUDED_KEYWORDS = (
