@@ -1,5 +1,5 @@
 import os
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.orm import sessionmaker, declarative_base
 
 RAW_DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./local_cicd.db").strip()
@@ -25,9 +25,17 @@ Base = declarative_base()
 
 
 def init_db():
-    """Server ආරම්භ වන විට වගු (Tables) නොමැති නම් ස්වයංක්‍රීයව සාදයි."""
+    """Create missing tables and apply small forward-compatible schema updates."""
     from app import models  # noqa: F401
     Base.metadata.create_all(bind=engine)
+    workflow_run_columns = {
+        column["name"] for column in inspect(engine).get_columns("workflow_runs")
+    }
+    if "conflict_reason" not in workflow_run_columns:
+        with engine.begin() as connection:
+            connection.execute(
+                text("ALTER TABLE workflow_runs ADD COLUMN conflict_reason TEXT")
+            )
 
 
 def get_db():
