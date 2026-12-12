@@ -4,3 +4,5 @@ httpx
 google-genai
 python-dotenv
 pydantic
+sqlalchemy
+psycopg2-binary
